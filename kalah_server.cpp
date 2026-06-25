@@ -1,10 +1,11 @@
 /*
- * КАЛАХ / BANTUMI — СЕРВЕР (Windows, Winsock2)
- * Правила как в Nokia 3310 Bantumi: 6 лунок, по 4 камня, свой калах справа.
- *
- * Компиляция (MinGW): g++ -std=c++17 -O2 -pthread -o server.exe kalah_server.cpp -lws2_32
- * Компиляция (MSVC):  cl /EHsc /O2 kalah_server.cpp ws2_32.lib
- * Запуск: server.exe [port]
+ * BANTUMI / KALAH - SERVER (Windows, Winsock2)
+ * Build with MSVC:
+ *   cl /EHsc /std:c++17 /O2 kalah_server_ascii.cpp ws2_32.lib /Fe:server.exe
+ * Build with MinGW:
+ *   g++ -std=c++17 -O2 -pthread -o server.exe kalah_server_ascii.cpp -lws2_32
+ * Run:
+ *   server.exe [port]
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -23,120 +24,9 @@
 
 using socklen_t = int;
 
-static const int PITS = 6;
+static const int PIT_COUNT = 6;
 static const int START_STONES = 4;
 static const int DEFAULT_PORT = 12345;
-
-struct MoveInfo {
-  bool again = false;
-  bool capture = false;
-  int captured = 0;
-};
-
-class KalahBoard {
-public:
-  int pits[2][PITS];
-  int store[2];
-
-  KalahBoard() { reset(); }
-
-  void reset() {
-    for (int p = 0; p < 2; ++p) {
-      for (int i = 0; i < PITS; ++i)
-        pits[p][i] = START_STONES;
-      store[p] = 0;
-    }
-  }
-
-  bool sideEmpty(int player) const {
-    for (int i = 0; i < PITS; ++i)
-      if (pits[player][i] > 0) return false;
-    return true;
-  }
-
-  void collectRest() {
-    for (int p = 0; p < 2; ++p) {
-      for (int i = 0; i < PITS; ++i) {
-        store[p] += pits[p][i];
-        pits[p][i] = 0;
-      }
-    }
-  }
-
-  // Ход игрока player из лунки pit (0..5).
-  // Порядок посева относительно игрока:
-  // свои лунки слева направо -> свой калах -> лунки противника справа налево.
-  bool makeMove(int player, int pit, MoveInfo& info, std::string& err) {
-    info = MoveInfo();
-
-    if (player < 0 || player > 1 || pit < 0 || pit >= PITS) {
-      err = "Неверный номер лунки";
-      return false;
-    }
-    if (pits[player][pit] <= 0) {
-      err = "Эта лунка пустая";
-      return false;
-    }
-
-    int opponent = 1 - player;
-    int stones = pits[player][pit];
-    pits[player][pit] = 0;
-
-    // 13 позиций: 0..5 свои лунки, 6 свой калах, 7..12 лунки противника.
-    // Калах противника в список не входит, туда камни не кладутся.
-    int pos = pit;
-    int lastPos = -1;
-
-    while (stones > 0) {
-      pos = (pos + 1) % (PITS * 2 + 1);
-
-      if (pos < PITS) {
-        pits[player][pos]++;
-      }
-      else if (pos == PITS) {
-        store[player]++;
-      }
-      else {
-        int oppPit = PITS * 2 - pos; // 7->5, 8->4, ..., 12->0
-        pits[opponent][oppPit]++;
-      }
-
-      lastPos = pos;
-      stones--;
-    }
-
-    // Последний камень попал в свой калах — игрок ходит ещё раз.
-    if (lastPos == PITS) {
-      info.again = true;
-      return true;
-    }
-
-    // Последний камень попал в свою пустую лунку — захват противоположной.
-    if (lastPos >= 0 && lastPos < PITS && pits[player][lastPos] == 1) {
-      int oppositePit = PITS - 1 - lastPos;
-      if (pits[opponent][oppositePit] > 0) {
-        info.capture = true;
-        info.captured = pits[opponent][oppositePit] + pits[player][lastPos];
-        store[player] += info.captured;
-        pits[player][lastPos] = 0;
-        pits[opponent][oppositePit] = 0;
-      }
-    }
-
-    return true;
-  }
-
-  std::string serialize(int turn) const {
-    std::ostringstream oss;
-    oss << "STATE";
-    for (int i = 0; i < PITS; ++i) oss << ' ' << pits[0][i];
-    oss << ' ' << store[0];
-    for (int i = 0; i < PITS; ++i) oss << ' ' << pits[1][i];
-    oss << ' ' << store[1];
-    oss << ' ' << (turn + 1);
-    return oss.str();
-  }
-};
 
 bool sendLine(SOCKET fd, const std::string& msg) {
   std::string out = msg + "\n";
@@ -161,112 +51,231 @@ bool recvLine(SOCKET fd, std::string& line) {
   return true;
 }
 
-class GameSession {
-  SOCKET fds[2];
-  KalahBoard board;
+struct MoveInfo {
+  bool ok = false;
+  bool extraTurn = false;
+  int captured = 0;
+  std::string error;
+};
 
-  void sendState(int turn) {
-    std::string s = board.serialize(turn);
-    sendLine(fds[0], s);
-    sendLine(fds[1], s);
-  }
-
-  void sendFinish() {
-    if (board.store[0] > board.store[1]) {
-      sendLine(fds[0], "WIN");
-      sendLine(fds[1], "LOSE");
-    }
-    else if (board.store[1] > board.store[0]) {
-      sendLine(fds[0], "LOSE");
-      sendLine(fds[1], "WIN");
-    }
-    else {
-      sendLine(fds[0], "DRAW");
-      sendLine(fds[1], "DRAW");
-    }
-  }
-
+class KalahBoard {
 public:
-  GameSession(SOCKET a, SOCKET b) {
-    fds[0] = a;
-    fds[1] = b;
+  int pits[2][PIT_COUNT];
+  int store[2];
+
+  KalahBoard() { reset(); }
+
+  void reset() {
+    for (int p = 0; p < 2; ++p) {
+      store[p] = 0;
+      for (int i = 0; i < PIT_COUNT; ++i)
+        pits[p][i] = START_STONES;
+    }
   }
 
-  void run() {
-    int turn = 0;
+  bool sideEmpty(int player) const {
+    for (int i = 0; i < PIT_COUNT; ++i)
+      if (pits[player][i] > 0) return false;
+    return true;
+  }
 
-    sendLine(fds[0], "START 1");
-    sendLine(fds[1], "START 2");
+  bool gameOver() const {
+    return sideEmpty(0) || sideEmpty(1);
+  }
 
-    while (true) {
-      if (board.sideEmpty(0) || board.sideEmpty(1)) {
-        board.collectRest();
-        sendState(turn);
-        sendFinish();
-        break;
+  void collectRest() {
+    for (int p = 0; p < 2; ++p) {
+      for (int i = 0; i < PIT_COUNT; ++i) {
+        store[p] += pits[p][i];
+        pits[p][i] = 0;
       }
+    }
+  }
 
-      int cur = turn;
-      int opp = 1 - turn;
+  MoveInfo makeMove(int player, int pitIndex) {
+    MoveInfo info;
 
-      sendState(turn);
-      sendLine(fds[cur], "YOUR_TURN");
-      sendLine(fds[opp], "WAIT");
+    if (player < 0 || player > 1) {
+      info.error = "Bad player";
+      return info;
+    }
+    if (pitIndex < 0 || pitIndex >= PIT_COUNT) {
+      info.error = "Pit must be from 1 to 6";
+      return info;
+    }
+    if (pits[player][pitIndex] == 0) {
+      info.error = "This pit is empty";
+      return info;
+    }
 
-      while (true) {
-        std::string line;
-        if (!recvLine(fds[cur], line)) {
-          sendLine(fds[opp], "OPPONENT_DISCONNECTED");
-          closesocket(fds[0]);
-          closesocket(fds[1]);
-          return;
+    int stones = pits[player][pitIndex];
+    pits[player][pitIndex] = 0;
+
+    int side = player;
+    int pos = pitIndex;
+    int lastSide = -1;
+    int lastPit = -1;
+    bool lastInStore = false;
+
+    while (stones > 0) {
+      if (side == player) {
+        ++pos;
+        if (pos == PIT_COUNT) {
+          ++store[player];
+          --stones;
+          lastInStore = true;
+          lastSide = -1;
+          lastPit = -1;
+
+          if (stones == 0) break;
+          side = 1 - player;
+          pos = -1;
+        } else {
+          ++pits[side][pos];
+          --stones;
+          lastInStore = false;
+          lastSide = side;
+          lastPit = pos;
         }
-
-        std::istringstream iss(line);
-        std::string cmd;
-        int pit;
-        iss >> cmd >> pit;
-
-        if (cmd != "MOVE" || pit < 1 || pit > PITS) {
-          sendLine(fds[cur], "ERROR Формат хода: MOVE 1..6");
-          sendLine(fds[cur], "YOUR_TURN");
+      } else {
+        ++pos;
+        if (pos == PIT_COUNT) {
+          side = player;
+          pos = -1;
           continue;
         }
 
-        MoveInfo info;
-        std::string err;
-        if (!board.makeMove(cur, pit - 1, info, err)) {
-          sendLine(fds[cur], "ERROR " + err);
-          sendLine(fds[cur], "YOUR_TURN");
-          continue;
-        }
-
-        std::ostringstream a, b;
-        a << "MOVE_RESULT " << pit << ' ' << (info.again ? 1 : 0)
-          << ' ' << (info.capture ? 1 : 0) << ' ' << info.captured;
-        b << "OPP_MOVE " << (cur + 1) << ' ' << pit << ' ' << (info.again ? 1 : 0)
-          << ' ' << (info.capture ? 1 : 0) << ' ' << info.captured;
-        sendLine(fds[cur], a.str());
-        sendLine(fds[opp], b.str());
-
-        if (board.sideEmpty(0) || board.sideEmpty(1)) {
-          board.collectRest();
-          sendState(turn);
-          sendFinish();
-          closesocket(fds[0]);
-          closesocket(fds[1]);
-          return;
-        }
-
-        if (!info.again) turn = opp;
-        break;
+        ++pits[side][pos];
+        --stones;
+        lastInStore = false;
+        lastSide = side;
+        lastPit = pos;
       }
     }
 
-    closesocket(fds[0]);
-    closesocket(fds[1]);
+    if (!lastInStore && lastSide == player && lastPit >= 0 && pits[player][lastPit] == 1) {
+      int oppositePit = PIT_COUNT - 1 - lastPit;
+      int enemy = 1 - player;
+      int enemyStones = pits[enemy][oppositePit];
+
+      if (enemyStones > 0) {
+        pits[player][lastPit] = 0;
+        pits[enemy][oppositePit] = 0;
+        store[player] += enemyStones + 1;
+        info.captured = enemyStones + 1;
+      }
+    }
+
+    info.ok = true;
+    info.extraTurn = lastInStore;
+
+    if (gameOver())
+      collectRest();
+
+    return info;
+  }
+
+  std::string stateLine(int currentPlayer) const {
+    std::ostringstream out;
+    out << "STATE " << (currentPlayer + 1) << " ";
+    out << store[0] << " ";
+    for (int i = 0; i < PIT_COUNT; ++i) out << pits[0][i] << " ";
+    out << store[1] << " ";
+    for (int i = 0; i < PIT_COUNT; ++i) out << pits[1][i] << " ";
+    return out.str();
+  }
+
+  int winner() const {
+    if (store[0] > store[1]) return 0;
+    if (store[1] > store[0]) return 1;
+    return -1;
   }
 };
+
+struct GameTable {
+  SOCKET fds[2] = { INVALID_SOCKET, INVALID_SOCKET };
+  KalahBoard board;
+};
+
+void sendState(GameTable& gt, int currentPlayer) {
+  std::string s = gt.board.stateLine(currentPlayer);
+  sendLine(gt.fds[0], s);
+  sendLine(gt.fds[1], s);
+}
+
+void gameSessionFixed(std::shared_ptr<GameTable> gt) {
+  std::cout << "[Server] Both players connected. Game started.\n";
+
+  sendLine(gt->fds[0], "ROLE 1");
+  sendLine(gt->fds[1], "ROLE 2");
+  sendLine(gt->fds[0], "START");
+  sendLine(gt->fds[1], "START");
+
+  int current = 0;
+
+  while (true) {
+    sendState(*gt, current);
+    sendLine(gt->fds[current], "YOUR_TURN");
+    sendLine(gt->fds[1 - current], "WAIT");
+
+    MoveInfo lastMove;
+    int playedPit = 0;
+
+    while (true) {
+      std::string line;
+      if (!recvLine(gt->fds[current], line)) {
+        sendLine(gt->fds[1 - current], "OPPONENT_DISCONNECTED");
+        closesocket(gt->fds[0]);
+        closesocket(gt->fds[1]);
+        std::cout << "[Server] Player disconnected.\n";
+        return;
+      }
+
+      std::istringstream iss(line);
+      std::string cmd;
+      int pitNumber = 0;
+      iss >> cmd >> pitNumber;
+
+      if (cmd != "MOVE") {
+        sendLine(gt->fds[current], "ERROR Bad command. Use: MOVE 1..6");
+        continue;
+      }
+
+      lastMove = gt->board.makeMove(current, pitNumber - 1);
+      if (!lastMove.ok) {
+        sendLine(gt->fds[current], "ERROR " + lastMove.error);
+        continue;
+      }
+
+      playedPit = pitNumber;
+      sendLine(gt->fds[current], "MOVE_RESULT " + std::to_string(lastMove.extraTurn ? 1 : 0) +
+        " " + std::to_string(lastMove.captured));
+      sendLine(gt->fds[1 - current], "OPPONENT_MOVE " + std::to_string(playedPit) +
+        " " + std::to_string(lastMove.captured));
+      break;
+    }
+
+    if (gt->board.gameOver()) {
+      sendState(*gt, current);
+      int w = gt->board.winner();
+      if (w == -1) {
+        sendLine(gt->fds[0], "DRAW");
+        sendLine(gt->fds[1], "DRAW");
+      } else {
+        sendLine(gt->fds[w], "WIN");
+        sendLine(gt->fds[1 - w], "LOSE");
+      }
+      break;
+    }
+
+    if (!lastMove.extraTurn)
+      current = 1 - current;
+  }
+
+  closesocket(gt->fds[0]);
+  closesocket(gt->fds[1]);
+  std::cout << "[Server] Game finished.\n";
+}
 
 int main(int argc, char* argv[]) {
   WSADATA wsaData;
@@ -307,13 +316,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  std::cout << "╔══════════════════════════════════════╗\n";
-  std::cout << "║      КАЛАХ / BANTUMI — СЕРВЕР      ║\n";
-  std::cout << "╚══════════════════════════════════════╝\n";
-  std::cout << "[Server] Слушаю порт " << port << "...\n";
+  std::cout << "+--------------------------------------+\n";
+  std::cout << "|      BANTUMI / KALAH SERVER         |\n";
+  std::cout << "+--------------------------------------+\n";
+  std::cout << "[Server] Listening on port " << port << "...\n";
 
   while (true) {
-    SOCKET fds[2] = { INVALID_SOCKET, INVALID_SOCKET };
+    auto gt = std::make_shared<GameTable>();
 
     for (int i = 0; i < 2; ++i) {
       sockaddr_in cliAddr{};
@@ -325,20 +334,15 @@ int main(int argc, char* argv[]) {
         continue;
       }
 
-      fds[i] = fd;
-      std::cout << "[Server] Подключился игрок " << (i + 1)
-                << " (" << inet_ntoa(cliAddr.sin_addr) << ")\n";
+      gt->fds[i] = fd;
+      std::cout << "[Server] Player " << (i + 1)
+        << " connected from " << inet_ntoa(cliAddr.sin_addr) << "\n";
 
       if (i == 0)
-        sendLine(fd, "WAIT Ожидаем второго игрока...");
+        sendLine(fd, "WAIT Waiting for second player...");
     }
 
-    std::cout << "[Server] Оба игрока подключены. Начинаем игру.\n";
-    std::thread([a = fds[0], b = fds[1]]() {
-      GameSession session(a, b);
-      session.run();
-      std::cout << "[Server] Игра завершена.\n";
-    }).detach();
+    std::thread([gt]() { gameSessionFixed(gt); }).detach();
   }
 
   closesocket(listenFd);
